@@ -6,14 +6,37 @@ command! Wq wq
 command! W w
 command! Q q
 
-function SudoWriteQuit()
-  w !pkexec tee %
-  q!
+" sudo write: neovim's :! has no tty, so plain `:w !sudo tee %` can't prompt.
+" Ask for the password in the cmdline, validate sudo with it, then write.
+function! SudoWrite() abort
+  call system('sudo -n true')
+  if v:shell_error
+    let l:pw = inputsecret('[sudo] password for ' . $USER . ': ')
+    call system('sudo -S -v', l:pw . "\n")
+    if v:shell_error
+      echohl ErrorMsg | echo 'sudo: authentication failed' | echohl None
+      return 0
+    endif
+  endif
+  execute 'silent write !sudo -n tee ' . shellescape(expand('%:p')) . ' >/dev/null'
+  if v:shell_error
+    echohl ErrorMsg | echo 'sudo tee failed' | echohl None
+    return 0
+  endif
+  setlocal nomodified
+  echo 'Written with sudo: ' . expand('%:p')
+  return 1
 endfunction
 
-cnoreabbrev w!! w !pkexec tee %
+function! SudoWriteQuit() abort
+  if SudoWrite()
+    q!
+  endif
+endfunction
+
+cnoreabbrev w!! call SudoWrite()
 cnoreabbrev wq!! call SudoWriteQuit()
-cnoreabbrev W!! w !pkexec tee %
+cnoreabbrev W!! call SudoWrite()
 cnoreabbrev Wq!! call SudoWriteQuit()
 cnoreabbrev WQ!! call SudoWriteQuit()
 
