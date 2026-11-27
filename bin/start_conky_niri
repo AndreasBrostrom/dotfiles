@@ -85,7 +85,11 @@ start() {
     shift 2
     [[ -n $output ]] && niri msg action focus-monitor "$output"
     local before=$(conky_count "$output")
-    CONKY_OUTPUT=$output conky -q "$@" -c "$CONF_DIR/$conf"
+    # Own scope per widget with a short stop timeout: at logout the conkys lose their
+    # display and ignore SIGTERM, and the default 90s stop timeout would hold up the
+    # next login until systemd force-kills them
+    CONKY_OUTPUT=$output systemd-run --user --scope --quiet --collect -p TimeoutStopSec=2s \
+        conky -q "$@" -c "$CONF_DIR/$conf"
     # Wait (max 5s) for the window before focus can move anywhere else
     for _ in $(seq 50); do
         (( $(conky_count "$output") > before )) && break
