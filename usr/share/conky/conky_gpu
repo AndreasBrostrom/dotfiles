@@ -1,0 +1,71 @@
+-- Grimdark (cold steel), shared with niri, waybar and rofi
+-- bone #d8d2c4, dim #8f8a80, light steel #7aa6c4, panel #1f1f1f
+-- GPU monitor, bottom right, under the CPU/memory widget (conky_cpu, which the start
+-- scripts raise by this widget's height) and right of the network one (conky_net).
+-- Same layout as a conky_cpu section: busy % graph on the left, bar + busiest processes
+-- on the right.
+-- Readings come from sysfs via conky_gpu.lua (amdgpu); the start scripts only start this
+-- widget when that finds a GPU.
+
+-- Helpers live next to this file (works from the dotfiles repo and /usr/share/conky)
+local dir = debug.getinfo(1, 'S').source:match('^@(.*)/') or '/usr/share/conky'
+local wayland = os.getenv('WAYLAND_DISPLAY') ~= nil
+
+conky.config = {
+	alignment = 'bottom_right',
+	gap_x = 20,
+	gap_y = 30,
+	minimum_width = 480,
+	maximum_width = 480,
+	background = true,
+	update_interval = 1.0,
+	double_buffer = true,
+	disable_auto_reload = true, -- a reload reopens the window on the focused output
+
+	-- niri (Wayland) or Xfce (X11); on X11 a 'desktop' window hides behind xfdesktop
+	output_backend = wayland and 'wayland' or 'x11',
+	out_to_wayland = wayland, out_to_x = not wayland, -- conky 1.24 and older name these instead of output_backend
+	xinerama_head = tonumber(os.getenv('CONKY_HEAD')) or 0, -- X11 screen, set by start_conky_xfce
+	own_window = true,
+	own_window_type = wayland and 'desktop' or 'normal',
+	own_window_hints = wayland and 'below' or 'undecorated,below,sticky,skip_taskbar,skip_pager',
+	use_xft = true, -- X11 only; Wayland always uses fontconfig
+	own_window_color = '#00000000', -- transparent; the rounded panel is drawn in Lua
+	own_window_colour = '#00000000', -- conky 1.24 and older spell it this way
+	border_inner_margin = 16,
+
+	draw_shades = false,
+	draw_outline = false,
+	draw_borders = false,
+
+	lua_load = dir .. '/conky_panel.lua ' .. dir .. '/conky_gpu.lua',
+	lua_draw_hook_pre = 'panel 18,55,240,90', -- graph box: x,y,w,h (as in conky_cpu)
+	draw_graph_borders = false,
+	show_graph_scale = false,
+	show_graph_range = false,
+
+	default_color = 'd8d2c4', -- bone
+	color1 = '8f8a80',        -- dim
+	color2 = '7aa6c4',        -- light steel
+
+	font = 'Roboto Mono:size=8',
+	font1 = 'Roboto:bold:size=8',
+}
+
+-- Same layout trick as conky_cpu: the right-hand list first (goto 286), then back up
+-- with a negative voffset for the graph at the left edge beside it.
+-- Heading: temperature, VRAM used / total, busy %; rows: name, VRAM, GPU %.
+local rows = {}
+for i = 1, 6 do
+	rows[i] = ('${goto 286}${color}${lua gpu_top name %d 16}${goto 400}${color1}${lua gpu_top vram %d}'
+		.. '${alignr}${color1}${lua gpu_top gpu %d}'):format(i, i, i)
+end
+
+-- Graph args: height,width  start-colour end-colour  scale (busy % is fixed 0-100)
+conky.text = [[
+${font1}${color2}GPU${font}${goto 286}${color1}${lua gpu edge}  ${color}${lua gpu vram_used}${color1} / ${lua gpu vram_total}${alignr}${color}${lua gpu busy}%
+${voffset 4}${goto 286}${color2}${lua_bar 5,210 gpu_busy}
+${voffset 2}]] .. table.concat(rows, '\n') .. [[
+
+${voffset -96}${lua_graph gpu_busy 90,240 3a5550 8fb8aa 100}
+]]

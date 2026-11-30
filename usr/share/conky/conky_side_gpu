@@ -1,0 +1,110 @@
+-- Grimdark (cold steel), shared with niri, waybar and rofi
+-- bone #d8d2c4, dim #8f8a80, light steel #7aa6c4, panel #1f1f1f
+-- Side screen, beside the memory widget and built line for line like it (conky_side_mem),
+-- so the two line up: heading and busy bar, busy graph, clocks/power/fan, VRAM heading and
+-- bar, temperatures and GTT, then the processes using the GPU most. Readings come from sysfs via conky_gpu.lua (amdgpu);
+-- the start scripts only start this widget when that finds a GPU.
+
+-- Helpers live next to this file (works from the dotfiles repo and /usr/share/conky)
+local dir = debug.getinfo(1, 'S').source:match('^@(.*)/') or '/usr/share/conky'
+local wayland = os.getenv('WAYLAND_DISPLAY') ~= nil
+local sys = dofile(dir .. '/conky_sys.lua') -- gpu name and what it can report
+local has = sys.gpu_dev.has
+
+conky.config = {
+	alignment = 'top_right', -- the start scripts place the side widgets with -x/-y
+	gap_x = 20,
+	gap_y = 30,
+	minimum_width = 440,
+	maximum_width = 440,
+	background = true,
+	update_interval = 1.0,
+	no_buffers = true,
+	double_buffer = true,
+	disable_auto_reload = true, -- a reload reopens the window on the focused output
+
+	-- niri (Wayland) or Xfce (X11); on X11 a 'desktop' window hides behind xfdesktop
+	output_backend = wayland and 'wayland' or 'x11',
+	out_to_wayland = wayland, out_to_x = not wayland, -- conky 1.24 and older name these instead of output_backend
+	xinerama_head = tonumber(os.getenv('CONKY_HEAD')) or 0, -- X11 screen, set by start_conky_xfce
+	own_window = true,
+	own_window_type = wayland and 'desktop' or 'normal',
+	own_window_hints = wayland and 'below' or 'undecorated,below,sticky,skip_taskbar,skip_pager',
+	use_xft = true, -- X11 only; Wayland always uses fontconfig
+	own_window_color = '#00000000', -- transparent; the rounded panel is drawn in Lua
+	own_window_colour = '#00000000', -- conky 1.24 and older spell it this way
+	border_inner_margin = 16,
+
+	draw_shades = false,
+	draw_outline = false,
+	draw_borders = false,
+
+	lua_load = dir .. '/conky_panel.lua ' .. dir .. '/conky_gpu.lua',
+	lua_draw_hook_pre = 'panel 18,65,440,60', -- graph box: x,y,w,h (as in conky_side_mem)
+	draw_graph_borders = false,
+	show_graph_scale = false,
+	show_graph_range = false,
+
+	default_color = 'd8d2c4', -- bone
+	color1 = '8f8a80',        -- dim
+	color2 = '7aa6c4',        -- light steel
+
+	font = 'Roboto Mono:size=8',
+	font1 = 'Roboto:bold:size=8',
+}
+
+local function esc(s)
+	return (s:gsub('%$', '$$$$'):gsub('#', '\\#'))
+end
+
+-- Detail rows in two columns (label 18 / value 80, label 248 / value 320), only for
+-- readings this GPU has (an iGPU has no fan or junction sensor); two per row
+local function rows(items)
+	local lines = {}
+	for i = 1, #items, 2 do
+		local a, b = items[i], items[i + 1]
+		local line = '${color1}' .. a[1] .. '${goto 80}${color}' .. a[2]
+		if b then line = line .. '${goto 248}${color1}' .. b[1] .. '${goto 320}${color}' .. b[2] end
+		lines[#lines + 1] = line
+	end
+	return table.concat(lines, '\n')
+end
+
+-- Under the graph, like memory's available/cached rows: clocks, power, fan
+local clocks = {}
+if has.sclk then clocks[#clocks + 1] = { 'core', '${lua gpu sclk}${color1} GHz' } end
+if has.power then
+	clocks[#clocks + 1] = { 'power', '${lua gpu power}${color1}'
+		.. (has.power_cap and ' / ${lua gpu power_cap}' or '') .. ' W' }
+end
+if has.mclk then clocks[#clocks + 1] = { 'memory', '${lua gpu mclk}${color1} GHz' } end
+if has.fan then clocks[#clocks + 1] = { 'fan', '${lua gpu fan}${color1} rpm' } end
+
+-- Under the VRAM bar, like memory's swap devices: temperatures and GTT
+local temps = {}
+for _, t in ipairs({ { 'edge', 'edge' }, { 'junction', 'junction' }, { 'mem', 'vram temp' } }) do
+	if has[t[1]] then temps[#temps + 1] = { t[2], '${lua gpu ' .. t[1] .. '}' } end
+end
+if has.gtt then temps[#temps + 1] = { 'gtt', '${lua gpu gtt_used}${color1} / ${lua gpu gtt_total}' } end
+
+local procs = {}
+for i = 1, 10 do
+	procs[i] = ('${color}${lua gpu_top name %d}${goto 270}${color1}${lua gpu_top pid %d}'
+		.. '${goto 340}${color}${lua gpu_top gpu %d}${alignr}${color1}${lua gpu_top vram %d}'):format(i, i, i, i)
+end
+
+-- Same lines and spacing as conky_side_mem.
+-- Graph args: height,width  start-colour end-colour  scale (busy % is fixed 0-100)
+conky.text = [[
+${font1}${color2}GPU${font}${goto 80}${color1}${lua gpu busy}%${alignr}${color}]] .. esc(sys.gpu) .. [[
+
+${voffset 4}${color2}${lua_bar 5,440 gpu_busy}
+${voffset 6}${lua_graph gpu_busy 60,440 3a5550 8fb8aa 100}
+${voffset 6}]] .. rows(clocks) .. [[
+
+${voffset 8}${font1}${color2}VRAM${font}${goto 80}${color1}${lua gpu vram_perc}%${alignr}${color}${lua gpu vram_used}${color1} / ${lua gpu vram_total}
+${voffset 4}${color2}${lua_bar 5,440 gpu_vram_perc}
+${voffset 4}]] .. rows(temps) .. [[
+
+${voffset 8}${font1}${color2}PROCESSES${font}${goto 270}${color1}pid${goto 340}gpu${alignr}vram
+${voffset 2}]] .. table.concat(procs, '\n') .. '\n'

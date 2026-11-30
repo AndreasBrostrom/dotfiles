@@ -9,7 +9,7 @@
 #   standing screen  No laptop screen but a portrait (rotated) output, like the office
 #                    desktop, three screens: clock on the main (center) screen; clock and
 #                    calendar on top of the right-most portrait with the wide CPU (every
-#                    core), memory and network widgets stacked at its bottom; CPU/memory,
+#                    core), GPU (if any), memory and network widgets stacked at its bottom; CPU/memory,
 #                    network and info as on the home screen, plus a clock at the top left,
 #                    on the left-most screen. With no left screen those go on the main one.
 #   otherwise        Everything on the largest screen.
@@ -33,7 +33,6 @@ if [[ -d $REPO_CONF ]]; then
 else
     CONF_DIR=${1:-/usr/share/conky}
 fi
-CONFIGS=(conky_clock conky_cpu conky_net conky_info)
 SIDE_GAP=10 # between stacked side widgets
 
 outputs=$(niri msg --json outputs)
@@ -97,6 +96,46 @@ start() {
     done
 }
 
+# GPU widgets only when conky_gpu.lua will find a GPU it can read (amdgpu)
+has_gpu() {
+    compgen -G '/sys/class/drm/card*/device/gpu_busy_percent' >/dev/null
+}
+
+# start_measured <config> <output> [extra conky args]: start, then set MEASURED_H to the
+# widget's real height (conky_panel.lua writes it to CONKY_SIZE_FILE). The window grows
+# to fit its text: wait (max 5s) for two equal readings.
+start_measured() {
+    local size_file last=
+    size_file=$(mktemp -u "${XDG_RUNTIME_DIR:-/tmp}/conky_size.XXXXXX")
+    CONKY_SIZE_FILE=$size_file start "$@"
+    MEASURED_H=
+    for _ in $(seq 25); do
+        MEASURED_H=$(cat "$size_file" 2>/dev/null)
+        [[ -n $MEASURED_H && $MEASURED_H -gt 20 && $MEASURED_H == "$last" ]] && break
+        last=$MEASURED_H
+        sleep 0.2
+    done
+    rm -f "$size_file"
+}
+
+# The stats on <output>: CPU/memory bottom right with the GPU widget under it (when there
+# is a GPU), network left of the bottom one, the info widget bottom left. The GPU widget
+# starts first so its height is known, then CPU/memory goes on top of it, the windows'
+# empty margins overlapping by STACK_OVERLAP so GPU follows memory with the same spacing
+# as memory follows CPU inside conky_cpu.
+STACK_OVERLAP=19
+start_stats() {
+    local out=$1
+    if has_gpu; then
+        start_measured conky_gpu "$out"
+        start conky_cpu "$out" -y $(( 30 + ${MEASURED_H:-171} - STACK_OVERLAP ))
+    else
+        start conky_cpu "$out"
+    fi
+    start conky_net "$out"
+    start conky_info "$out"
+}
+
 # Restart cleanly: stop every conky of this user, also ones left from an Xfce or i3
 # session or a previous login. Those lose their display, spin at 100% CPU and ignore
 # SIGTERM, so force-kill stragglers. Xfce's wait for its side screen goes too.
@@ -110,42 +149,31 @@ pkill -9 -x -u "$USER" conky
 prev=$(niri msg --json focused-output | jq -r '.name // empty')
 
 if [[ -n $side && $side != "$main" ]]; then
-    # Right-most (portrait): clock and calendar on top; network, memory and CPU stacked up
-    # from the bottom (CPU highest). Each widget reports its real height (CONKY_SIZE_FILE,
+    # Right-most (portrait): clock and calendar on top; network, memory, GPU and CPU stacked
+    # up from the bottom (CPU highest). Each widget reports its real height (CONKY_SIZE_FILE,
     # see conky_panel.lua), so the stack fits however many cores or swap devices there are.
     start conky_clock "$side"
     y=30
-    for conf in conky_side_net conky_side_mem conky_side_cpu; do
-        size_file=$(mktemp -u "${XDG_RUNTIME_DIR:-/tmp}/conky_size.XXXXXX")
-        CONKY_SIZE_FILE=$size_file start "$conf" "$side" -a bottom_right -y $y
-        # The window grows to fit its text: wait (max 5s) for two equal readings
-        height= last=
-        for _ in $(seq 25); do
-            height=$(cat "$size_file" 2>/dev/null)
-            [[ -n $height && $height -gt 20 && $height == "$last" ]] && break
-            last=$height
-            sleep 0.2
-        done
-        rm -f "$size_file"
-        (( y += ${height:-400} + SIDE_GAP ))
+    side_confs=(conky_side_net conky_side_mem conky_side_cpu)
+    # GPU between memory and CPU when there is one
+    has_gpu && side_confs=(conky_side_net conky_side_mem conky_side_gpu conky_side_cpu)
+    for conf in "${side_confs[@]}"; do
+        start_measured "$conf" "$side" -a bottom_right -y $y
+        (( y += ${MEASURED_H:-400} + SIDE_GAP ))
     done
     # systemctl status header, top left of the same screen
     start conky_systemd "$side"
     if [[ -n $left && $left != "$main" ]]; then
         start conky_clock "$main"
         CONKY_CLOCK_LEFT=1 start conky_clock "$left" -a top_left
-        start conky_cpu "$left"
-        start conky_net "$left"
-        start conky_info "$left"
+        start_stats "$left"
     else
-        for conf in "${CONFIGS[@]}"; do
-            start "$conf" "$main"
-        done
+        start conky_clock "$main"
+        start_stats "$main"
     fi
 else
-    for conf in "${CONFIGS[@]}"; do
-        start "$conf" "$main"
-    done
+    start conky_clock "$main"
+    start_stats "$main"
     # Laptop: systemctl status header right of the info widget, bottoms lined up
     # (x: 20 + conky_info (580 + 2 * 16 margin) + 20). Only when the whole bottom row
     # fits: info, systemd (340 + 32), net (280 + 32) and cpu (480 + 32) plus the gaps

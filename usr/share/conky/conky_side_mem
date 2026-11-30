@@ -38,7 +38,7 @@ conky.config = {
 	draw_borders = false,
 
 	lua_load = dir .. '/conky_panel.lua',
-	lua_draw_hook_pre = 'panel 18,65,440,50', -- graph box: x,y,w,h (measured)
+	lua_draw_hook_pre = 'panel 18,65,440,60', -- graph box: x,y,w,h (measured)
 	draw_graph_borders = false,
 	show_graph_scale = false,
 	show_graph_range = false,
@@ -74,11 +74,12 @@ for i = 1, 10 do
 		.. '${goto 340}${color}${top_mem mem %d}%%${alignr}${color1}${top_mem mem_res %d}'):format(i, i, i, i)
 end
 
--- Graph args: height,width  start-colour end-colour (memory graph is fixed 0-100%)
+-- Graph args: height,width  start-colour end-colour (memory graph is fixed 0-100%);
+-- 60 tall like the CPU and GPU graphs
 conky.text = [[
 ${font1}${color2}MEMORY${font}${goto 80}${color1}${memperc}%${alignr}${color}${mem}${color1} / ${memmax}
 ${voffset 4}${color2}${membar 5,440}
-${voffset 6}${memgraph 50,440 3d3a35 a8a294}
+${voffset 6}${memgraph 60,440 3d3a35 a8a294}
 ${voffset 6}${color1}available${goto 80}${color}${memeasyfree}${goto 248}${color1}cached${goto 320}${color}${cached}
 ${color1}free${goto 80}${color}${memfree}${goto 248}${color1}buffers${goto 320}${color}${buffers}
 ${voffset 8}${font1}${color2}SWAP${font}${goto 80}${color1}${swapperc}%${alignr}${color}${swap}${color1} / ${swapmax}

@@ -2,18 +2,22 @@
 -- bone #d8d2c4, dim #8f8a80, light steel #7aa6c4, panel #1f1f1f
 -- Side screen, right edge at the bottom of the stack: network, a wider take on conky_net
 -- to line up with the CPU (conky_side_cpu) and memory (conky_side_mem) widgets above it.
+-- With CONKY_NET_CONNS set (start_conky_xfce, when the GPU widget makes a second column)
+-- it grows left by a column: the busiest TCP connections (conky_conns.lua) beside it.
 
 -- Helpers live next to this file (works from the dotfiles repo and /usr/share/conky)
 local dir = debug.getinfo(1, 'S').source:match('^@(.*)/') or '/usr/share/conky'
 local wayland = os.getenv('WAYLAND_DISPLAY') ~= nil
 local sys = dofile(dir .. '/conky_sys.lua') -- network interface for this machine
+local wide = os.getenv('CONKY_NET_CONNS') ~= nil
+local OFF = wide and 486 or 0 -- the network part moves right by a column (476 + 10 gap)
 
 conky.config = {
 	alignment = 'top_right', -- start_conky_xfce stacks the side widgets with -y
 	gap_x = 20,
 	gap_y = 30,
-	minimum_width = 440,
-	maximum_width = 440,
+	minimum_width = 440 + OFF,
+	maximum_width = 440 + OFF,
 	background = true,
 	update_interval = 1.0,
 	net_avg_samples = 1,
@@ -37,8 +41,8 @@ conky.config = {
 	draw_outline = false,
 	draw_borders = false,
 
-	lua_load = dir .. '/conky_panel.lua',
-	lua_draw_hook_pre = 'panel 18,65,210,50 248,65,210,50', -- graph boxes: x,y,w,h (measured)
+	lua_load = dir .. '/conky_panel.lua' .. (wide and ' ' .. dir .. '/conky_conns.lua' or ''),
+	lua_draw_hook_pre = ('panel %d,65,210,60 %d,65,210,60'):format(18 + OFF, 248 + OFF), -- graph boxes: x,y,w,h (measured)
 	draw_graph_borders = false,
 	show_graph_scale = false,
 	show_graph_range = false,
@@ -68,14 +72,37 @@ else
 	}
 end
 
--- Two columns of details under the graphs: left label 18 / value 100, right 248 / 330
+-- Two columns of details under the graphs: left label 18 / value 100, right 248 / 330.
+-- Every line starts with a goto so the whole part can move right by OFF.
 -- Graph args: height,width  start-colour end-colour
-conky.text = ([[
-${font1}${color2}NETWORK${font}${goto 80}${color1}LINK_NAME${alignr}${addr NETDEV}
-${voffset 4}LINK_BAR
-${voffset 6}${downspeedgraph NETDEV 50,210 3a5566 7aa6c4}${goto 248}${upspeedgraph NETDEV 50,210 5a5650 d8d2c4}
-${voffset 6}${color2}download${alignr 230}${color}${downspeed NETDEV}${goto 248}${color1}upload${alignr}${color}${upspeed NETDEV}
-${voffset 6}${color1}total down${goto 100}${color}${totaldown NETDEV}${goto 248}${color1}total up${goto 330}${color}${totalup NETDEV}
-LINK_RATE${goto 248}${color1}gateway${goto 330}${color1}${gw_ip}
-${color1}connections${goto 100}${color}${tcp_portmon 1 65535 count}${color1} tcp${goto 248}${color1}dns${goto 330}${color1}${execi 600 grep -m1 ^nameserver /etc/resolv.conf | cut -d' ' -f2}
+local net = ([[
+${goto 18}${font1}${color2}NETWORK${font}${goto 80}${color1}LINK_NAME${alignr}${addr NETDEV}
+${voffset 4}${goto 18}LINK_BAR
+${voffset 6}${goto 18}${downspeedgraph NETDEV 60,210 3a5566 7aa6c4}${goto 248}${upspeedgraph NETDEV 60,210 5a5650 d8d2c4}
+${voffset 6}${goto 18}${color2}download${alignr 230}${color}${downspeed NETDEV}${goto 248}${color1}upload${alignr}${color}${upspeed NETDEV}
+${voffset 6}${goto 18}${color1}total down${goto 100}${color}${totaldown NETDEV}${goto 248}${color1}total up${goto 330}${color}${totalup NETDEV}
+${goto 18}LINK_RATE${goto 248}${color1}gateway${goto 330}${color1}${gw_ip}
+${goto 18}${color1}connections${goto 100}${color}${tcp_portmon 1 65535 count}${color1} tcp${goto 248}${color1}dns${goto 330}${color1}${execi 600 grep -m1 ^nameserver /etc/resolv.conf | cut -d' ' -f2}
 ]]):gsub('LINK_NAME', link.name):gsub('LINK_BAR', link.bar):gsub('LINK_RATE', link.rate):gsub('NETDEV', sys.iface)
+net = net:gsub('%${goto (%d+)}', function(x) return '${goto ' .. (tonumber(x) + OFF) .. '}' end)
+
+if not wide then
+	conky.text = net
+else
+	-- Connections on the left (x 18-458, right edge = alignr 486): process, remote host,
+	-- port, down and up rates. Written first, then a negative voffset takes the network
+	-- part back up beside it. Its first line shares the heading line; the 9 lines below
+	-- (column header + 8 rows, 15px each in Xfce, 6px of voffset) end above the network
+	-- part's bottom so the window keeps its height.
+	local rows = {}
+	for i = 1, 8 do
+		rows[i] = ('${color}${lua conn name %d 14}${goto 114}${color1}${lua conn host %d 20}'
+			.. '${goto 250}${color1}${lua conn port %d}${alignr 564}${color}${lua conn down %d}'
+			.. '${alignr 486}${color1}${lua conn up %d}'):format(i, i, i, i, i)
+	end
+	local first, rest = net:match('^([^\n]*)\n(.*)$')
+	conky.text = '${font1}${color2}CONNECTIONS${font}${goto 114}${color1}${lua conn_count} tcp established' .. first .. '\n'
+		.. '${voffset 4}${color1}process${goto 114}remote${goto 250}port${alignr 564}down${alignr 486}up\n'
+		.. '${voffset 2}' .. table.concat(rows, '\n') .. '\n'
+		.. '${voffset -141}' .. rest -- back up 6 + 9 rows * 15 (the next line adds its own 4)
+end

@@ -3,6 +3,7 @@
 -- Fields:
 --   iface, wireless    network interface with the default route, and whether it is Wi-Fi
 --   cpu_temp, gpu_temp conky snippets for the temperatures ('' when there is no sensor)
+--   gpu_dev            the GPU the widgets show (conky_gpu.lua: card, has, ...; card nil if none)
 --   host, bios, cpu, gpu, cores, threads, display, desktop   static info for conky_info
 --   has(cmd)           whether a command is installed
 
@@ -47,9 +48,13 @@ for _, name in ipairs({ 'k10temp', 'zenpower', 'coretemp', 'cpu_thermal', 'acpit
 	end
 end
 
+-- GPU: the one the GPU widgets show (conky_gpu.lua: amdgpu with the most VRAM)
+local dir = debug.getinfo(1, 'S').source:match('^@(.*)/') or '.'
+M.gpu_dev = dofile(dir .. '/conky_gpu.lua')
+
 M.gpu_temp = ''
-if hwmon.amdgpu then
-	M.gpu_temp = '${hwmon amdgpu temp 1}°C'
+if M.gpu_dev.hwmon_index then
+	M.gpu_temp = '${hwmon ' .. M.gpu_dev.hwmon_index .. ' temp 1}°C'
 elseif M.has('nvidia-smi') then
 	M.gpu_temp = '${execi 10 nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader}°C'
 end
@@ -67,7 +72,8 @@ end
 M.bios = read('/sys/class/dmi/id/bios_version'):match('^%S*')
 
 M.cpu = sh("grep -m1 'model name' /proc/cpuinfo | sed 's/.*: //; s/ with .*//; s/(R)//g; s/(TM)//g; s/ @ .*//; s/ CPU / /; s/ [0-9]*-Core Processor//'")
-M.gpu = sh("lspci | grep -m1 -E 'VGA|3D|Display' | sed 's/.*: //; s/.*\\[\\(.*\\)\\].*/\\1/'")
+M.gpu = sh("lspci " .. (M.gpu_dev.pci and "-s " .. M.gpu_dev.pci or "")
+	.. " | grep -m1 -E 'VGA|3D|Display' | sed 's/.*: //; s/.*\\[\\(.*\\)\\].*/\\1/'")
 M.threads = sh('nproc')
 M.cores = sh("lscpu | awk -F: '/^Core\\(s\\) per socket/ {gsub(/ /, \"\", $2); print $2}'")
 
