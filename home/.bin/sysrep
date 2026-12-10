@@ -1,0 +1,729 @@
+#!/bin/bash
+# sysrep: one-shot system report for the terminal, local or over ssh (ssh host sysrep).
+# CPU, memory, GPU, network and connections like the conky widgets, sampled once and exit.
+# Readings come from /proc and /sys (amdgpu straight from sysfs, NVIDIA via nvidia-smi);
+# ss, ip and lspci are used when they are there.
+
+_verbose="false"
+_interval="0.5"
+_top=5
+_color="auto"
+_sections=()
+_patterns=()
+_status=0
+
+function showHelp() {
+    echo "Usage: $(basename "$0") [OPTIONS] [SECTION...]"
+    echo ""
+    echo "Snapshot of the system load, then exit. Without sections everything is shown."
+    echo ""
+    echo "Sections:"
+    echo "  cpu                            Usage, load and temperature"
+    echo "  mem, memory, ram               Memory and swap"
+    echo "  gpu                            GPU load, VRAM and temperature (amdgpu, nvidia)"
+    echo "  net, network                   Traffic on the default interface"
+    echo "  conn, conns, connections       TCP/UDP socket counts"
+    echo ""
+    echo "Options:"
+    echo "  --verbose, -V                  Breakdown per section: cores, top processes, GPU clocks,"
+    echo "                                 interfaces, listening ports, busiest connections"
+    echo "  --process, -p PATTERN          Only show processes matching PATTERN (regex, name or"
+    echo "                                 command line, case ignored); repeatable. Exits 1 when"
+    echo "                                 a pattern matches nothing. Add sections to show them too"
+    echo "  --top, -n N                    Processes/rows in the verbose lists (default $_top)"
+    echo "  --interval, -i SEC             Sample time for rates and usage (default $_interval)"
+    echo "  --no-color                     Plain output (also NO_COLOR or when piped)"
+    echo "  -h, --help                     Show this help message"
+    echo ""
+    echo "Examples:"
+    echo "  $(basename "$0")                         everything, one line each"
+    echo "  $(basename "$0") -V gpu                  GPU only, with clocks and top GPU processes"
+    echo "  $(basename "$0") -p nginx -p php-fpm     just those processes"
+    echo "  ssh server $(basename "$0") -V cpu mem   remote check"
+}
+
+# Handle Arguments
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --verbose|-V)
+            _verbose="true"
+            ;;
+        --process|-p)
+            [[ -z "$2" ]] && echo "$(basename "$0"): $1 needs a pattern" >&2 && exit 2
+            _patterns+=("$2")
+            shift
+            ;;
+        --process=*)
+            _patterns+=("${1#*=}")
+            ;;
+        --top|-n)
+            [[ ! "$2" =~ ^[0-9]+$ ]] && echo "$(basename "$0"): $1 needs a number" >&2 && exit 2
+            _top="$2"
+            shift
+            ;;
+        --interval|-i)
+            [[ ! "$2" =~ ^[0-9]*\.?[0-9]+$ ]] && echo "$(basename "$0"): $1 needs seconds" >&2 && exit 2
+            _interval="$2"
+            shift
+            ;;
+        --no-color)
+            _color="false"
+            ;;
+        -h|--help)
+            showHelp
+            exit 0
+            ;;
+        cpu)                            _sections+=("cpu") ;;
+        mem|memory|ram)                 _sections+=("mem") ;;
+        gpu)                            _sections+=("gpu") ;;
+        net|network)                    _sections+=("net") ;;
+        conn|conns|connections)         _sections+=("conn") ;;
+        *)
+            echo "$(basename "$0"): unknown option or section '$1'" >&2
+            echo "Try '$(basename "$0") --help'." >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+# Nothing asked for: every section, unless only processes were asked for
+if [[ ${#_sections[@]} -eq 0 && ${#_patterns[@]} -eq 0 ]]; then
+    _sections=(cpu mem gpu net conn)
+fi
+function want() { [[ " ${_sections[*]} " == *" $1 "* ]]; }
+function isVerbose() { [[ $_verbose == "true" ]]; }
+
+# Colors and bars
+if [[ $_color == "auto" ]]; then
+    [[ -t 1 && -z "${NO_COLOR:-}" ]] && _color="true" || _color="false"
+fi
+if [[ $_color == "true" ]]; then
+    B=$'\e[1m' D=$'\e[2m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' C=$'\e[36m' N=$'\e[0m'
+else
+    B="" D="" R="" G="" Y="" C="" N=""
+fi
+_locale="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+if [[ ${_locale,,} == *utf-8* || ${_locale,,} == *utf8* ]]; then
+    _full="█" _empty="░" _down="↓" _up="↑" _deg="°C"
+else
+    _full="#" _empty="-" _down="rx" _up="tx" _deg="C"
+fi
+# Terminal width; piped or over ssh without a tty there is none, assume a wide one
+_cols=""
+[[ -t 1 ]] && _cols=$(tput cols 2>/dev/null)
+[[ ! "$_cols" =~ ^[0-9]+$ ]] && _cols=${COLUMNS:-120}
+(( _cols < 60 )) && _cols=60
+
+# Color for a percentage: green, yellow from 60, red from 85
+function lvl() {
+    if (( $1 >= 85 )); then printf '%s' "$R"
+    elif (( $1 >= 60 )); then printf '%s' "$Y"
+    else printf '%s' "$G"; fi
+}
+function rep() {
+    local s
+    printf -v s '%*s' "$2" ''
+    printf '%s' "${s// /$1}"
+}
+# bar PERCENT [WIDTH]
+function bar() {
+    local p=$1 w=${2:-20} f
+    (( p > 100 )) && p=100
+    (( p < 0 )) && p=0
+    f=$(( (p * w + 50) / 100 ))
+    printf '%s%s%s%s%s' "$(lvl "$p")" "$(rep "$_full" "$f")" "$D" "$(rep "$_empty" $((w - f)))" "$N"
+}
+# First line of a file, nothing when it can't be read
+function rd() {
+    local v
+    { read -r v < "$1"; } 2>/dev/null && printf '%s' "$v"
+}
+# Section label: 6 wide, bold cyan
+function label() { printf '%s%-6s%s' "$B$C" "$1" "$N"; }
+_ind="      "
+
+# Shared awk helpers: sizes the way conky prints them (820MiB, 4.44GiB, 11.2GiB)
+_awklib='
+function human(b,   u, i) {
+    split("B KiB MiB GiB TiB PiB", u, " ")
+    i = 1
+    while (b >= 1024 && i < 6) { b /= 1024; i++ }
+    if (i == 1 || b >= 100) return sprintf("%d%s", b + 0.5, u[i])
+    return sprintf(b < 10 ? "%.2f%s" : "%.1f%s", b, u[i])
+}
+function loopback(a) { return a ~ /^127\./ || a == "::1" || a ~ /^::ffff:127\./ || a == "[::1]" }
+'
+
+_tmp=$(mktemp -d "${TMPDIR:-/tmp}/sysrep.XXXXXX") || exit 1
+trap 'rm -rf "$_tmp"' EXIT
+
+# What has to be sampled twice
+_need_cpu="false" _need_pstat="false" _need_net="false" _need_gpuproc="false" _need_ss="false"
+want cpu && _need_cpu="true"
+want net && _need_net="true"
+isVerbose && want conn && _need_ss="true"
+isVerbose && want gpu && _need_gpuproc="true"
+if isVerbose && (want cpu || want mem); then _need_pstat="true"; fi
+if [[ ${#_patterns[@]} -gt 0 ]]; then _need_pstat="true"; _need_gpuproc="true"; fi
+
+# GPUs: amdgpu cards expose gpu_busy_percent (Intel doesn't, it's left out)
+_gpu_dev=() _gpu_card=() _gpu_pci=() _gpu_hwmon=()
+for _d in /sys/class/drm/card[0-9]*; do
+    [[ ${_d##*/} == *-* ]] && continue
+    [[ -r "$_d/device/gpu_busy_percent" ]] || continue
+    _gpu_dev+=("$_d/device")
+    _gpu_card+=("${_d##*/card}")
+    _gpu_pci+=("$(grep -m1 '^PCI_SLOT_NAME=' "$_d/device/uevent" 2>/dev/null | cut -d= -f2)")
+    _h=""
+    for _hw in "$_d"/device/hwmon/hwmon*; do [[ -r "$_hw/name" ]] && _h="$_hw" && break; done
+    _gpu_hwmon+=("$_h")
+done
+_nvidia="false"
+command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1 && _nvidia="true"
+[[ $_nvidia == "false" && ${#_gpu_dev[@]} -eq 0 ]] && _need_gpuproc="false"
+
+# DRM clients (amdgpu, intel, ...) from /proc/<pid>/fdinfo: only our own processes unless root
+_drm_files=()
+function snapFdinfo() {
+    [[ ${#_drm_files[@]} -gt 0 ]] && grep -s -H '^drm-' "${_drm_files[@]}" > "$1"
+}
+
+function snap() {
+    local n=$1
+    rd /proc/uptime | cut -d' ' -f1 > "$_tmp/up$n"
+    [[ $_need_cpu == "true" ]] && grep '^cpu' /proc/stat > "$_tmp/stat$n"
+    [[ $_need_net == "true" ]] && tail -n +3 /proc/net/dev > "$_tmp/net$n"
+    [[ $_need_pstat == "true" ]] && cat /proc/[0-9]*/stat > "$_tmp/pstat$n" 2>/dev/null
+    [[ $_need_gpuproc == "true" ]] && snapFdinfo "$_tmp/fd$n"
+    [[ $_need_ss == "true" ]] && ss -tinpH state established > "$_tmp/ss$n" 2>/dev/null
+}
+
+if [[ $_need_gpuproc == "true" ]]; then
+    mapfile -t _drm_files < <(grep -s -l -m1 '^drm-client-id' /proc/[0-9]*/fdinfo/* 2>/dev/null)
+fi
+
+snap 0
+# Sleep the interval, reading the GPU busy percent along the way (it jumps around)
+_busy=()
+for _i in "${!_gpu_dev[@]}"; do _busy[_i]=0; done
+_steps=1
+want gpu && [[ ${#_gpu_dev[@]} -gt 0 ]] && _steps=5
+_step=$(awk -v t="$_interval" -v s="$_steps" 'BEGIN { printf "%.3f", t / s }')
+for (( _k = 0; _k < _steps; _k++ )); do
+    sleep "$_step"
+    if [[ $_steps -gt 1 ]]; then
+        for _i in "${!_gpu_dev[@]}"; do
+            _b=$(rd "${_gpu_dev[_i]}/gpu_busy_percent")
+            _busy[_i]=$(( _busy[_i] + ${_b:-0} ))
+        done
+    fi
+done
+snap 1
+_elapsed=$(awk -v a="$(<"$_tmp/up0")" -v b="$(<"$_tmp/up1")" 'BEGIN { d = b - a; printf "%.3f", (d > 0 ? d : 0.001) }')
+
+_hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+_memtotal=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
+_threads=$(grep -c '^cpu[0-9]' /proc/stat)
+
+# Process table (tab separated): pid user cpu% mem% rss_bytes gpu% vram_bytes threads tcp comm args
+# Arguments: [PATTERN]  only matching processes; nothing for all
+_ps_done="false"
+function collectProcs() {
+    [[ $_ps_done == "true" ]] && return
+    _ps_done="true"
+    if ! ps -eo pid=,ppid=,user:12=,rss=,nlwp=,args= > "$_tmp/ps" 2>/dev/null; then
+        echo "$(basename "$0"): ps (procps) not found or too limited, no process lists" >&2
+    fi
+    # GPU use per pid (all cards together)
+    gpuProcs | awk -F'\t' '{ g[$2] += $3; v[$2] += $4 } END { for (p in g) printf "%s\t%.1f\t%.0f\n", p, g[p], v[p] }' > "$_tmp/gpupid"
+    # Established TCP connections per pid (other users' sockets need root)
+    : > "$_tmp/tcppid"
+    if [[ ${#_patterns[@]} -gt 0 ]] && command -v ss >/dev/null 2>&1; then
+        ss -tnpH state established 2>/dev/null | grep -o 'pid=[0-9]*' | sort | uniq -c \
+            | awk '{ sub(/pid=/, "", $2); print $2 "\t" $1 }' > "$_tmp/tcppid"
+    fi
+    # This script and the shells above it (ssh host 'sysrep -p x') match their own pattern
+    _skip=" $$ "
+    local p=$$ pp
+    while [[ $p -gt 1 ]]; do
+        pp=$(awk '{ sub(/.*\) /, ""); print $2 }' "/proc/$p/stat" 2>/dev/null)
+        [[ -z "$pp" ]] && break
+        _skip+="$pp "
+        p=$pp
+    done
+    touch "$_tmp/pstat0" "$_tmp/pstat1"
+}
+function procTable() {
+    collectProcs
+    SYSREP_PATTERN="$1" SYSREP_SKIP="$_skip" awk -v hz="$_hz" -v el="$_elapsed" -v memkb="$_memtotal" -v self="$$" '
+        function parse(line, a,   i, rest) {
+            i = index(line, " ("); a["pid"] = substr(line, 1, i - 1)
+            rest = line; sub(/^[^(]*\(/, "", rest)
+            a["comm"] = rest; sub(/\) [^)]*$/, "", a["comm"])
+            sub(/.*\) /, "", rest)
+            split(rest, f, " ")
+            a["ticks"] = f[12] + f[13]
+        }
+        FILENAME == ARGV[1] { parse($0, a); t0[a["pid"]] = a["ticks"]; next }
+        FILENAME == ARGV[2] { parse($0, a); t1[a["pid"]] = a["ticks"]; comm[a["pid"]] = a["comm"]; next }
+        FILENAME == ARGV[3] { split($0, f, "\t"); gpu[f[1]] = f[2]; vram[f[1]] = f[3]; next }
+        FILENAME == ARGV[4] { split($0, f, "\t"); tcp[f[1]] = f[2]; next }
+        {
+            pid = $1; ppid = $2; user = $3; rss = $4; thr = $5
+            args = $0; sub(/^ *[0-9]+ +[0-9]+ +[^ ]+ +[0-9]+ +[0-9]+ /, "", args)
+            if (index(ENVIRON["SYSREP_SKIP"], " " pid " ") || ppid == self) next
+            c = (pid in comm) ? comm[pid] : args; sub(/ .*/, "", c)
+            pat = tolower(ENVIRON["SYSREP_PATTERN"])
+            if (pat != "" && tolower(c) !~ pat && tolower(args) !~ pat) next
+            cpu = (pid in t0 && pid in t1) ? (t1[pid] - t0[pid]) / hz / el * 100 : 0
+            if (cpu < 0) cpu = 0
+            printf "%s\t%s\t%.1f\t%.1f\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\n", pid, user, cpu,
+                memkb ? rss * 100 / memkb : 0, rss * 1024, (pid in gpu) ? gpu[pid] : "",
+                (pid in vram) ? vram[pid] : "", thr, (pid in tcp) ? tcp[pid] : "", c, args
+        }
+    ' "$_tmp/pstat0" "$_tmp/pstat1" "$_tmp/gpupid" "$_tmp/tcppid" "$_tmp/ps"
+}
+# printProcs COLUMNS... < table   columns: pid user cpu mem rss gpu vram thr tcp cmd
+function printProcs() {
+    awk -F'\t' -v cols="$*" -v width="$_cols" -v ind="$_ind" -v D="$D" -v N="$N" -v B="$B" "$_awklib"'
+        BEGIN {
+            n = split(cols, c, " ")
+            hdr["pid"] = "%-8s";  name["pid"] = "PID"
+            hdr["user"] = "%-10s"; name["user"] = "USER"
+            hdr["cpu"] = "%6s";   name["cpu"] = "CPU%"
+            hdr["mem"] = "%6s";   name["mem"] = "MEM%"
+            hdr["rss"] = "%9s";   name["rss"] = "RSS"
+            hdr["gpu"] = "%6s";   name["gpu"] = "GPU%"
+            hdr["vram"] = "%9s";  name["vram"] = "VRAM"
+            hdr["thr"] = "%5s";   name["thr"] = "THR"
+            hdr["tcp"] = "%5s";   name["tcp"] = "TCP"
+            line = ind; used = length(ind)
+            for (i = 1; i <= n; i++) if (c[i] != "cmd") {
+                s = sprintf(hdr[c[i]], name[c[i]]) "  "; line = line s; used += length(s)
+            }
+            print D line "COMMAND" N
+        }
+        {
+            line = ind
+            for (i = 1; i <= n; i++) {
+                k = c[i]
+                if (k == "pid") v = $1
+                else if (k == "user") v = substr($2, 1, 10)
+                else if (k == "cpu") v = $3
+                else if (k == "mem") v = $4
+                else if (k == "rss") v = human($5)
+                else if (k == "gpu") v = ($6 == "" ? "-" : $6)
+                else if (k == "vram") v = ($7 == "" ? "-" : human($7))
+                else if (k == "thr") v = $8
+                else if (k == "tcp") v = ($9 == "" ? "-" : $9)
+                else continue
+                line = line sprintf(hdr[k], v) "  "
+            }
+            cmd = ($11 == "" ? "[" $10 "]" : $11)
+            room = width - used - 1
+            if (room < 10) room = 10
+            # Too long: the program without its path (/usr/lib/firefox/firefox -> firefox)
+            if (length(cmd) > room && $11 != "") {
+                prog = cmd; sub(/ .*/, "", prog); rest = substr(cmd, length(prog) + 1)
+                sub(/.*\//, "", prog); cmd = prog rest
+            }
+            if (length(cmd) > room) cmd = substr(cmd, 1, room - 1) "…"
+            print line cmd
+        }
+    '
+}
+
+# Per DRM client GPU use: card pid gpu% vram_bytes (gfx + compute engine time over the interval)
+function gpuProcs() {
+    [[ -s "$_tmp/fd1" ]] || return
+    awk -v el="$_elapsed" '
+        BEGIN { size["KiB"] = 1024; size["MiB"] = 1048576; size["GiB"] = 1073741824 }
+        {
+            i = index($0, ":drm-"); path = substr($0, 1, i - 1); kv = substr($0, i + 5)
+            j = index(kv, ":"); k = substr(kv, 1, j - 1); v = substr(kv, j + 1)
+            gsub(/^[ \t]+|[ \t]+$/, "", v)
+            split(v, p, " ")
+            val = (p[2] in size) ? p[1] * size[p[2]] : p[1]
+            if (FILENAME == ARGV[1]) {
+                if (k == "engine-gfx" || k == "engine-compute") ns0[path] += val
+                next
+            }
+            if (k == "pdev") pdev[path] = v
+            else if (k == "client-id") id[path] = v
+            else if (k == "engine-gfx" || k == "engine-compute") ns1[path] += val
+            else if (k == "total-vram") tv[path] = val
+            else if (k == "memory-vram") mv[path] = val
+        }
+        END {
+            for (path in id) {
+                key = pdev[path] "/" id[path]
+                if (key in seen) continue
+                seen[key] = 1
+                split(path, s, "/")
+                g = (path in ns0) ? (ns1[path] - ns0[path]) / (el * 1e9) * 100 : 0
+                if (g < 0) g = 0
+                printf "%s\t%s\t%.3f\t%.0f\n", pdev[path], s[3], g, (path in tv) ? tv[path] : mv[path]
+            }
+        }
+    ' "$_tmp/fd0" "$_tmp/fd1" 2>/dev/null
+    if [[ $_nvidia == "true" ]]; then
+        nvidia-smi --query-compute-apps=gpu_bus_id,pid,used_memory --format=csv,noheader,nounits 2>/dev/null \
+            | awk -F', *' '{ printf "%s\t%s\t\t%.0f\n", tolower($1), $2, $3 * 1048576 }'
+    fi
+}
+
+# ---------------------------------------------------------------- header
+function header() {
+    local host os kernel up
+    host=$(rd /proc/sys/kernel/hostname)
+    os=$( . /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-$NAME}" )
+    kernel=$(uname -r)
+    up=$(awk '{ s = int($1); d = int(s / 86400); h = int(s % 86400 / 3600); m = int(s % 3600 / 60)
+        if (d) printf "%dd %dh", d, h; else if (h) printf "%dh %dm", h, m; else printf "%dm", m }' /proc/uptime)
+    printf '%s%s%s%s  %s%s · %s · up %s · %s%s\n' "$B" "$(whoami 2>/dev/null)@" "$host" "$N" "$D" \
+        "${os:-$(uname -s)}" "$kernel" "$up" "$(date '+%Y-%m-%d %H:%M')" "$N"
+}
+
+# ---------------------------------------------------------------- cpu
+function cpuTemp() {
+    local h n f l z
+    for h in /sys/class/hwmon/hwmon*; do
+        n=$(rd "$h/name")
+        case "$n" in
+            k10temp|zenpower|coretemp)
+                for f in "$h"/temp*_label; do
+                    l=$(rd "$f")
+                    if [[ $l == Tctl || $l == Tdie || $l == Package* ]]; then
+                        echo $(( $(rd "${f%_label}_input") / 1000 )); return
+                    fi
+                done
+                [[ -r "$h/temp1_input" ]] && echo $(( $(rd "$h/temp1_input") / 1000 )) && return
+                ;;
+            cpu_thermal|soc_thermal|cpu-thermal)
+                echo $(( $(rd "$h/temp1_input") / 1000 )); return
+                ;;
+        esac
+    done
+    for z in /sys/class/thermal/thermal_zone*; do
+        case "$(rd "$z/type")" in
+            x86_pkg_temp|cpu*|soc*|acpitz) echo $(( $(rd "$z/temp") / 1000 )); return ;;
+        esac
+    done
+}
+function tempColor() {
+    if (( $1 >= 85 )); then printf '%s' "$R"; elif (( $1 >= 70 )); then printf '%s' "$Y"; else printf '%s' "$N"; fi
+}
+
+function showCpu() {
+    # name busy% per cpu line, from two /proc/stat reads
+    awk 'NR == FNR { t0[$1] = $2+$3+$4+$5+$6+$7+$8+$9; i0[$1] = $5+$6; next }
+        { t = $2+$3+$4+$5+$6+$7+$8+$9; i = $5+$6; dt = t - t0[$1]
+          printf "%s %.1f\n", $1, (dt > 0 ? (dt - (i - i0[$1])) * 100 / dt : 0) }' \
+        "$_tmp/stat0" "$_tmp/stat1" > "$_tmp/cpu"
+    local pct load temp lc
+    pct=$(awk '$1 == "cpu" { print $2 }' "$_tmp/cpu")
+    read -r l1 l5 l15 procs _ < /proc/loadavg
+    temp=$(cpuTemp)
+    lc=$(awk -v l="$l1" -v t="$_threads" 'BEGIN { r = l / t; print (r >= 1 ? 85 : (r >= 0.7 ? 60 : 0)) }')
+    printf '%s %s %s%5s%%%s  load %s%s %s %s%s %s/%s%s' "$(label CPU)" "$(bar "${pct%.*}")" \
+        "$(lvl "${pct%.*}")" "$pct" "$N" "$(lvl "$lc")" "$l1" "$l5" "$l15" "$N" "$D" "$_threads" "$N"
+    [[ -n "$temp" ]] && printf '  %s%s%s%s' "$(tempColor "$temp")" "$temp" "$_deg" "$N"
+    echo
+    isVerbose || return
+
+    local model freq gov
+    model=$(awk -F': *' '/^model name|^Hardware|^Model/ { print $2; exit }' /proc/cpuinfo)
+    freq=$(cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq 2>/dev/null \
+        | awk '{ s += $1; if ($1 > m) m = $1; n++ } END { if (n) printf "%.2f GHz avg, %.2f max", s / n / 1e6, m / 1e6 }')
+    [[ -z "$freq" ]] && freq=$(awk -F': *' '/^cpu MHz/ { s += $2; n++ } END { if (n) printf "%.2f GHz avg", s / n / 1000 }' /proc/cpuinfo)
+    gov=$(rd /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)
+    printf '%s%s%s%s\n' "$_ind" "${model:-unknown cpu}" "$D" " · $_threads threads${freq:+ · $freq}${gov:+ · $gov} · procs ${procs}$N"
+
+    # Per core grid
+    local per=$(( (_cols - ${#_ind}) / 23 )) i=0 name p
+    (( per > 8 )) && per=8
+    (( per < 1 )) && per=1
+    while read -r name p; do
+        [[ $name == cpu ]] && continue
+        (( i % per == 0 )) && printf '%s' "$_ind"
+        printf '%s%-6s%s%s %s%5s%%%s  ' "$D" "$name" "$N" "$(bar "${p%.*}" 8)" "$(lvl "${p%.*}")" "$p" "$N"
+        (( ++i % per == 0 )) && echo
+    done < "$_tmp/cpu"
+    (( i % per != 0 )) && echo
+    procTable | sort -t$'\t' -k3,3nr | head -n "$_top" | printProcs pid user cpu mem cmd
+}
+
+# ---------------------------------------------------------------- memory
+function showMem() {
+    awk "$_awklib"'{ m[$1] = $2 * 1024 } END {
+        used = m["MemTotal:"] - m["MemAvailable:"]; su = m["SwapTotal:"] - m["SwapFree:"]
+        printf "%d %s %s %s %s %d %s %s %s %s %s\n", m["MemTotal:"] ? used * 100 / m["MemTotal:"] : 0,
+            human(used), human(m["MemTotal:"]), human(su), human(m["SwapTotal:"]),
+            m["SwapTotal:"] ? su * 100 / m["SwapTotal:"] : 0, human(m["MemAvailable:"]),
+            human(m["Cached:"] + m["SReclaimable:"]), human(m["Buffers:"]), human(m["Shmem:"]), human(m["Dirty:"])
+    }' /proc/meminfo > "$_tmp/mem"
+    local pct used total sused stotal spct avail cached buffers shmem dirty
+    read -r pct used total sused stotal spct avail cached buffers shmem dirty < "$_tmp/mem"
+    printf '%s %s %s%5s%%%s  %s / %s  %sswap%s %s%s%s / %s\n' "$(label MEM)" "$(bar "$pct")" "$(lvl "$pct")" \
+        "$pct" "$N" "$used" "$total" "$D" "$N" "$(lvl "$spct")" "$sused" "$N" "$stotal"
+    isVerbose || return
+
+    printf '%s%savailable%s %s  %scached%s %s  %sbuffers%s %s  %sshared%s %s  %sdirty%s %s\n' "$_ind" \
+        "$D" "$N" "$avail" "$D" "$N" "$cached" "$D" "$N" "$buffers" "$D" "$N" "$shmem" "$D" "$N" "$dirty"
+    tail -n +2 /proc/swaps 2>/dev/null | awk -v ind="$_ind" -v D="$D" -v N="$N" "$_awklib"'
+        { printf "%s%sswap%s %s %s(%s, prio %s)%s  %s / %s\n", ind, D, N, $1, D, $2, $5, N, human($4 * 1024), human($3 * 1024) }'
+    procTable | sort -t$'\t' -k5,5nr | head -n "$_top" | printProcs pid user rss mem cpu cmd
+}
+
+# ---------------------------------------------------------------- gpu
+function gpuName() {
+    command -v lspci >/dev/null 2>&1 || return
+    lspci -mm -s "$1" 2>/dev/null | awk -F'"' '{ d = $6; if (match(d, /\[.*\]/)) d = substr(d, RSTART + 1, RLENGTH - 2); print d; exit }'
+}
+function showGpu() {
+    local n=$(( ${#_gpu_dev[@]} )) i dev h lab busy vu vt vp temp name
+    if [[ $n -eq 0 && $_nvidia == "false" ]]; then
+        printf '%s %sno amdgpu or nvidia GPU found%s\n' "$(label GPU)" "$D" "$N"
+        return
+    fi
+    [[ $_nvidia == "true" ]] && n=$(( n + 1 ))
+    gpuProcs > "$_tmp/gpuproc"
+    for i in "${!_gpu_dev[@]}"; do
+        dev=${_gpu_dev[i]} h=${_gpu_hwmon[i]}
+        lab="GPU"; (( n > 1 )) && lab="GPU${_gpu_card[i]}"
+        busy=$(awk -v s="${_busy[i]}" -v n="$_steps" 'BEGIN { printf "%.1f", s / n }')
+        [[ $_steps -eq 1 ]] && busy="$(rd "$dev/gpu_busy_percent").0"
+        vu=$(rd "$dev/mem_info_vram_used") vt=$(rd "$dev/mem_info_vram_total")
+        vp=0; [[ -n "$vt" && "$vt" -gt 0 ]] && vp=$(( vu * 100 / vt ))
+        temp=""
+        [[ -n "$h" && -r "$h/temp1_input" ]] && temp=$(( $(rd "$h/temp1_input") / 1000 ))
+        name=$(gpuName "${_gpu_pci[i]}")
+        printf '%s %s %s%5s%%%s  vram %s%s%s / %s' "$(label "$lab")" "$(bar "${busy%.*}")" "$(lvl "${busy%.*}")" \
+            "$busy" "$N" "$(lvl "$vp")" "$(awk "$_awklib"'BEGIN { print human('"${vu:-0}"') }')" "$N" \
+            "$(awk "$_awklib"'BEGIN { print human('"${vt:-0}"') }')"
+        [[ -n "$temp" ]] && printf '  %s%s%s%s' "$(tempColor "$temp")" "$temp" "$_deg" "$N"
+        [[ -n "$name" ]] && printf '  %s%s%s' "$D" "$name" "$N"
+        echo
+        isVerbose || continue
+        showAmdDetails "$dev" "$h"
+        gpuTop "${_gpu_pci[i]}"
+    done
+    [[ $_nvidia == "true" ]] && showNvidia
+}
+function showAmdDetails() {
+    local dev=$1 h=$2 f l v parts=() temps=()
+    for f in "$h"/freq*_label; do
+        [[ -r "$f" ]] || continue
+        l=$(rd "$f"); v=$(rd "${f%_label}_input")
+        [[ $l == sclk ]] && l="core"
+        [[ $l == mclk ]] && l="memory"
+        parts+=("$D$l$N $(awk -v v="$v" 'BEGIN { printf "%.2f GHz", v / 1e9 }')")
+    done
+    v=$(rd "$h/power1_average"); [[ -z "$v" ]] && v=$(rd "$h/power1_input")
+    if [[ -n "$v" ]]; then
+        l=$(rd "$h/power1_cap")
+        parts+=("${D}power$N $(( v / 1000000 ))${l:+ / $(( l / 1000000 ))} W")
+    fi
+    v=$(rd "$h/fan1_input"); [[ -n "$v" ]] && parts+=("${D}fan$N $v rpm")
+    for f in "$h"/temp*_label; do
+        [[ -r "$f" ]] || continue
+        v=$(( $(rd "${f%_label}_input") / 1000 ))
+        temps+=("$D$(rd "$f")$N $(tempColor "$v")$v$_deg$N")
+    done
+    v=$(rd "$dev/mem_info_gtt_used")
+    [[ -n "$v" ]] && temps+=("${D}gtt$N $(awk "$_awklib"'BEGIN { print human('"$v"') " / " human('"$(rd "$dev/mem_info_gtt_total")"') }')")
+    [[ ${#parts[@]} -gt 0 ]] && printf '%s%s\n' "$_ind" "$(IFS='|'; echo "${parts[*]}" | sed 's/|/  /g')"
+    [[ ${#temps[@]} -gt 0 ]] && printf '%s%s\n' "$_ind" "$(IFS='|'; echo "${temps[*]}" | sed 's/|/  /g')"
+}
+# Busiest GPU processes on one card (PCI slot)
+function gpuTop() {
+    collectProcs
+    awk -F'\t' -v OFS='\t' -v pci="${1,,}" '
+        FILENAME == ARGV[1] { if (tolower($1) == pci || substr(tolower($1), 5) == pci) { g[$2] += $3; v[$2] += $4 } next }
+        ($1 in g) { $6 = sprintf("%.1f", g[$1]); $7 = v[$1]; print }
+    ' "$_tmp/gpuproc" <(procTable) \
+        | sort -t$'\t' -k6,6nr -k7,7nr | head -n "$_top" > "$_tmp/gputop"
+    if [[ -s "$_tmp/gputop" ]]; then
+        printProcs pid user gpu vram cmd < "$_tmp/gputop"
+    else
+        printf '%s%sno GPU processes visible%s%s\n' "$_ind" "$D" "$( [[ $EUID -ne 0 ]] && echo ' (other users need root)')" "$N"
+    fi
+}
+function showNvidia() {
+    local idx name util mu mt temp pw pcap sclk mclk fan bus lab
+    while IFS=',' read -r idx name util mu mt temp pw pcap sclk mclk fan bus; do
+        idx=${idx// /} util=${util// /} temp=${temp// /}
+        lab="GPU"; (( ${#_gpu_dev[@]} > 0 )) || [[ $idx != 0 ]] && lab="NV$idx"
+        local vp=0; [[ ${mt// /} -gt 0 ]] && vp=$(( ${mu// /} * 100 / ${mt// /} ))
+        printf '%s %s %s%5s%%%s  vram %s%sMiB%s / %sMiB  %s%s%s%s  %s%s%s\n' "$(label "$lab")" "$(bar "$util")" \
+            "$(lvl "$util")" "$util.0" "$N" "$(lvl "$vp")" "${mu// /}" "$N" "${mt// /}" "$(tempColor "$temp")" "$temp" "$_deg" "$N" \
+            "$D" "${name# }" "$N"
+        isVerbose || continue
+        printf '%s%score%s %s MHz  %smemory%s %s MHz  %spower%s %s /%s W  %sfan%s %s%%\n' "$_ind" "$D" "$N" "${sclk# }" \
+            "$D" "$N" "${mclk# }" "$D" "$N" "${pw# }" "$pcap" "$D" "$N" "${fan# }"
+        gpuTop "$(echo "${bus# }" | tr 'A-F' 'a-f')"
+    done < <(nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.gr,clocks.mem,fan.speed,pci.bus_id \
+        --format=csv,noheader,nounits 2>/dev/null)
+}
+
+# ---------------------------------------------------------------- network
+function defaultIface() {
+    awk '$2 == "00000000" && $1 != "lo" { print $1; exit }' /proc/net/route 2>/dev/null
+}
+function ifaceAddr() {
+    command -v ip >/dev/null 2>&1 || return
+    ip -o addr show dev "$1" 2>/dev/null | awk -v fam="${2:-inet}" '$3 == fam && $0 !~ / fe80:/ { print $4; exit }'
+}
+function netRates() {
+    # iface rx/s tx/s rx_total tx_total
+    awk -v el="$_elapsed" '{ sub(/:/, " ") }
+        NR == FNR { r0[$1] = $2; t0[$1] = $10; next }
+        { printf "%s %.0f %.0f %s %s\n", $1, ($2 - r0[$1]) / el, ($10 - t0[$1]) / el, $2, $10 }' "$_tmp/net0" "$_tmp/net1"
+}
+function showNet() {
+    netRates > "$_tmp/rates"
+    local dev addr
+    dev=$(defaultIface)
+    # No default route: the busiest interface
+    [[ -z "$dev" ]] && dev=$(awk '$1 != "lo" { print $4 + $5, $1 }' "$_tmp/rates" | sort -nr | awk 'NR == 1 { print $2 }')
+    addr=$(ifaceAddr "$dev")
+    [[ -z "$addr" ]] && addr=$(ifaceAddr "$dev" inet6)
+    awk -v dev="$dev" -v addr="$addr" -v lab="$(label NET)" -v dn="$_down" -v up="$_up" -v D="$D" -v N="$N" -v G="$G" -v Y="$Y" "$_awklib"'
+        $1 == dev { printf "%s %s %s%s%s  %s %9s/s%s  %s %9s/s%s  %stotal %s / %s%s\n", lab, dev, D, addr, N,
+            G dn, human($2), N, Y up, human($3), N, D, human($4), human($5), N }' "$_tmp/rates"
+    isVerbose || return
+
+    printf '%s%s%-14s %-5s %10s %12s %12s %10s %10s  %s%s\n' "$_ind" "$D" "IFACE" "STATE" "SPEED" "RX/s" "TX/s" "RX" "TX" "ADDRESS" "$N"
+    local name rx tx rxt txt state speed veth=0 a
+    while read -r name rx tx rxt txt; do
+        [[ $name == lo ]] && continue
+        [[ $name == veth* ]] && { veth=$(( veth + 1 )); continue; }
+        state=$(rd "/sys/class/net/$name/operstate")
+        [[ $state == down ]] && continue
+        speed=$(rd "/sys/class/net/$name/speed")
+        [[ -n "$speed" && "$speed" -gt 0 ]] && speed="$speed Mb/s" || speed="-"
+        a=$(ifaceAddr "$name"); [[ -z "$a" ]] && a=$(ifaceAddr "$name" inet6)
+        awk -v ind="$_ind" -v n="$name" -v s="$state" -v sp="$speed" -v a="${a:--}" -v rx="$rx" -v tx="$tx" \
+            -v rxt="$rxt" -v txt="$txt" -v B="$( [[ $name == "$dev" ]] && echo "$B")" -v N="$N" "$_awklib"'
+            BEGIN { printf "%s%s%-14s%s %-5s %10s %10s/s %10s/s %10s %10s  %s\n", ind, B, n, N, s, sp, human(rx), human(tx), human(rxt), human(txt), a }'
+    done < "$_tmp/rates"
+    (( veth > 0 )) && printf '%s%s+ %d veth interfaces%s\n' "$_ind" "$D" "$veth" "$N"
+    local gw dns
+    # /proc/net/route has the gateway as little-endian hex (0100000A = 10.0.0.1); no strtonum in mawk
+    gw=$(awk 'function hex(h,   i, v) { v = 0; for (i = 1; i <= 2; i++) v = v * 16 + index("0123456789ABCDEF", toupper(substr(h, i, 1))) - 1; return v }
+        $2 == "00000000" && $1 != "lo" { g = $3; printf "%d.%d.%d.%d via %s", hex(substr(g, 7, 2)), hex(substr(g, 5, 2)),
+            hex(substr(g, 3, 2)), hex(substr(g, 1, 2)), $1; exit }' /proc/net/route 2>/dev/null)
+    [[ -z "$gw" ]] && command -v ip >/dev/null 2>&1 && gw=$(ip route show default 2>/dev/null | awk '{ print $3 " via " $5; exit }')
+    dns=$(awk '/^nameserver/ { printf "%s%s", n++ ? ", " : "", $2 }' /etc/resolv.conf 2>/dev/null)
+    printf '%s%sgateway%s %s  %sdns%s %s\n' "$_ind" "$D" "$N" "${gw:--}" "$D" "$N" "${dns:--}"
+}
+
+# ---------------------------------------------------------------- connections
+function showConn() {
+    # States from /proc/net/tcp*: 01 established, 0A listen, 06 time-wait, 08 close-wait
+    local est lis tw cw udp
+    read -r est lis tw cw < <(cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk '
+        $4 == "01" { e++ } $4 == "0A" { l++ } $4 == "06" { t++ } $4 == "08" { c++ }
+        END { print e + 0, l + 0, t + 0, c + 0 }')
+    udp=$(cat /proc/net/udp /proc/net/udp6 2>/dev/null | awk '!/local_address/ { n++ } END { print n + 0 }')
+    printf '%s %stcp%s %s%s%s established  %s listening  %s time-wait' "$(label CONN)" "$D" "$N" "$B" "$est" "$N" "$lis" "$tw"
+    (( cw > 0 )) && printf '  %s%s close-wait%s' "$Y" "$cw" "$N"
+    printf '  %sudp%s %s\n' "$D" "$N" "$udp"
+    isVerbose || return
+    if ! command -v ss >/dev/null 2>&1; then
+        printf '%s%sinstall iproute2 (ss) for listening ports and busiest connections%s\n' "$_ind" "$D" "$N"
+        return
+    fi
+
+    # Listening ports: one entry per port/proto/process, loopback-only binds marked
+    ss -tulnpH 2>/dev/null | awk -v ind="$_ind" -v width="$_cols" -v D="$D" -v N="$N" -v Y="$Y" "$_awklib"'
+        {
+            proto = $1; addr = $5; port = addr; sub(/.*:/, "", port); host = addr; sub(/:[^:]*$/, "", host)
+            gsub(/^\[|\]$/, "", host); sub(/%.*/, "", host)
+            if (proto == "udp" && host ~ /^(22[4-9]|23[0-9])\.|^ff/) next   # multicast groups
+            p = ""; if (match($0, /users:\(\("[^"]+"/)) p = substr($0, RSTART + 9, RLENGTH - 10)
+            k = sprintf("%06d %s %s", port, proto, p)
+            if (!(k in keys)) { keys[k] = 1; lo[k] = 1; order[++n] = k }
+            if (!loopback(host)) lo[k] = 0
+        }
+        END {
+            # sort by port
+            for (i = 2; i <= n; i++) { v = order[i]; for (j = i - 1; j >= 1 && order[j] > v; j--) order[j + 1] = order[j]; order[j + 1] = v }
+            line = ind D "listen" N "  "; len = length(ind) + 8
+            for (i = 1; i <= n; i++) {
+                split(order[i], f, " ")
+                item = (f[1] + 0) "/" f[2] (f[3] != "" ? " " f[3] : "") (lo[order[i]] ? D " (local)" N : "")
+                plain = item; gsub(/\033\[[0-9;]*m/, "", plain)
+                if (len + length(plain) + 2 > width && len > length(ind) + 8) { print line; line = ind "        "; len = length(ind) + 8 }
+                line = line item "  "; len += length(plain) + 2
+            }
+            if (n) print line; else print ind D "listen  nothing" N
+        }'
+
+    # Remote peers by connection count
+    ss -tnH state established 2>/dev/null | awk "$_awklib"'
+        { h = $4; sub(/:[0-9]+$/, "", h); gsub(/^\[|\]$/, "", h); sub(/^::ffff:/, "", h); if (!loopback(h)) c[h]++ }
+        END { for (h in c) printf "%d %s\n", c[h], h }' | sort -nr | head -n "$_top" > "$_tmp/peers"
+    if [[ -s "$_tmp/peers" ]]; then
+        printf '%s%speers%s   %s\n' "$_ind" "$D" "$N" "$(awk -v D="$D" -v N="$N" '{ printf "%s%s %s×%d%s", (NR > 1 ? "  " : ""), $2, D, $1, N }' "$_tmp/peers")"
+    fi
+
+    # Busiest connections from the kernel byte counters between the two reads
+    awk -v el="$_elapsed" "$_awklib"'
+        /^[^ \t]/ {
+            key = $3 " " $4; p = $3; sub(/.*:/, ":", p)
+            if (match($0, /users:\(\("[^"]+"/)) p = substr($0, RSTART + 9, RLENGTH - 10)
+            proc[key] = p; peer = $4; sub(/:[0-9]+$/, "", peer); gsub(/^\[|\]$/, "", peer); sub(/^::ffff:/, "", peer)
+            lo[key] = loopback(peer); next
+        }
+        {
+            rx = 0; tx = 0
+            if (match($0, /bytes_received:[0-9]+/)) rx = substr($0, RSTART + 15, RLENGTH - 15)
+            if (match($0, /bytes_acked:[0-9]+/)) tx = substr($0, RSTART + 12, RLENGTH - 12)
+            if (FILENAME == ARGV[1]) { r0[key] = rx; t0[key] = tx; next }
+            if (!(key in r0) || lo[key]) next
+            d = (rx - r0[key]) / el; u = (tx - t0[key]) / el
+            if (d + u > 0) printf "%.0f\t%.0f\t%.0f\t%s\t%s\n", d + u, d, u, key, proc[key]
+        }' "$_tmp/ss0" "$_tmp/ss1" 2>/dev/null | sort -t$'\t' -k1,1nr | head -n "$_top" > "$_tmp/busy"
+    if [[ -s "$_tmp/busy" ]]; then
+        printf '%s%s%-18s %-42s %11s %11s%s\n' "$_ind" "$D" "PROCESS" "REMOTE" "$_down/s" "$_up/s" "$N"
+        awk -F'\t' -v ind="$_ind" -v D="$D" -v N="$N" "$_awklib"'{
+            split($4, a, " "); printf "%s%-18s %-42s %9s/s %9s/s\n", ind, substr($5 == "" ? "-" : $5, 1, 18), substr(a[2], 1, 42), human($2), human($3)
+        }' "$_tmp/busy"
+    else
+        printf '%s%sno tcp traffic in the last %ss%s\n' "$_ind" "$D" "$_interval" "$N"
+    fi
+}
+
+# ---------------------------------------------------------------- processes
+function showProcs() {
+    local pat rows count
+    for pat in "${_patterns[@]}"; do
+        procTable "$pat" | sort -t$'\t' -k3,3nr -k5,5nr > "$_tmp/match"
+        count=$(wc -l < "$_tmp/match")
+        if [[ $count -eq 0 ]]; then
+            printf '%s %sno process matches%s %s\n' "$(label PROC)" "$R" "$N" "$pat"
+            _status=1
+            continue
+        fi
+        rows=$count
+        if ! isVerbose && (( rows > 10 )); then rows=10; fi
+        awk -F'\t' -v lab="$(label PROC)" -v pat="$pat" -v n="$count" -v D="$D" -v N="$N" -v B="$B" "$_awklib"'
+            { c += $3; m += $4; r += $5; g += $6; v += $7; t += $8; s += $9 }
+            END { printf "%s %s%s%s  %s%d process%s%s  cpu %.1f%%  mem %.1f%%  rss %s", lab, B, pat, N, D, n, n == 1 ? "" : "es", N, c, m, human(r)
+                  if (v > 0 || g > 0) printf "  gpu %.1f%%  vram %s", g, human(v)
+                  printf "  threads %d  tcp %d\n", t, s }' "$_tmp/match"
+        head -n "$rows" "$_tmp/match" | printProcs pid user cpu mem rss gpu vram thr tcp cmd
+        (( rows < count )) && printf '%s%s+ %d more, -V shows all%s\n' "$_ind" "$D" $(( count - rows )) "$N"
+    done
+}
+
+header
+want cpu && showCpu
+want mem && showMem
+want gpu && showGpu
+want net && showNet
+want conn && showConn
+[[ ${#_patterns[@]} -gt 0 ]] && showProcs
+exit $_status
