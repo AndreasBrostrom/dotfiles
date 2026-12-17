@@ -11,7 +11,8 @@
 #                    calendar on top of the right-most portrait with the wide CPU (every
 #                    core), GPU (if any), memory and network widgets stacked at its bottom; CPU/memory,
 #                    network and info as on the home screen, plus a clock at the top left,
-#                    on the left-most screen. With no left screen those go on the main one.
+#                    on the left-most screen, and the docker containers at the bottom
+#                    right of the main screen. With no left screen those go on the main one.
 #   otherwise        Everything on the largest screen.
 # Override the choice with output names from `niri msg outputs` (CONKY_LEFT only matters
 # for the standing screen layout), e.g. in niri:
@@ -165,6 +166,8 @@ if [[ -n $side && $side != "$main" ]]; then
     start conky_systemd "$side"
     if [[ -n $left && $left != "$main" ]]; then
         start conky_clock "$main"
+        # Docker containers with status, bottom right of the main screen (nothing else is there)
+        start conky_docker "$main"
         CONKY_CLOCK_LEFT=1 start conky_clock "$left" -a top_left
         start_stats "$left"
     else

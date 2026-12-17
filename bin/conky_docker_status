@@ -1,0 +1,39 @@
+#!/bin/bash
+# Docker containers with their status as conky markup, for usr/share/conky/conky_docker.
+# Uses the root docker daemon (the user is in the docker group, no sudo needed).
+# Running ones first, in bone; stopped (exited, created) dim; trouble (restarting,
+# unhealthy, dead, non-zero exit) in rust. At most MAX_LINES containers, the rest as
+# "+N more". Prints nothing when there are no containers, so the widget stays invisible.
+# --placeholder: print a note instead when there are no containers or docker can't be
+#                reached, to see the widget is alive.
+
+export DOCKER_HOST=unix:///var/run/docker.sock
+MAX_LINES=12
+NAME_WIDTH=28
+
+PLACEHOLDER=0
+[[ $1 == --placeholder ]] && PLACEHOLDER=1
+
+note() { (( PLACEHOLDER )) && echo "\${font1}\${color2}DOCKER\${font}"$'\n'"\${color1}$1"; exit 0; }
+
+out=$(docker ps -a --format '{{.State}}|{{.Names}}|{{.Status}}' 2>/dev/null) || note "- docker not reachable -"
+[[ -z $out ]] && note "- no containers -"
+
+# Running first (state sorted backwards: running, restarting, paused, exited, dead, created)
+out=$(sort -s -t'|' -k1,1r <<<"$out")
+total=$(wc -l <<<"$out")
+
+echo '${font1}${color2}DOCKER${font}'
+while IFS='|' read -r state name status; do
+    case $status in
+        *unhealthy*|Restarting*|Dead*) color='${color3}' ;;
+        Exited\ \(0\)*|Created*|Paused*) color='${color1}' ;;
+        Exited*) color='${color3}' ;;
+        *) color='${color}' ;;
+    esac
+    (( ${#name} > NAME_WIDTH )) && name="${name:0:NAME_WIDTH-1}…"
+    # conky would expand a $ in a container name
+    echo "${color}${name//\$/\$\$}\${alignr}${status//\$/\$\$}"
+done < <(head -n "$MAX_LINES" <<<"$out")
+(( total > MAX_LINES )) && echo "\${color1}+$(( total - MAX_LINES )) more"
+exit 0

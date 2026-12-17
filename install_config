@@ -29,6 +29,7 @@ niri=(
   ".config/fuzzel"
   ".config/rofi" # Used in niri
   "bin/start_conky_niri"
+  "bin/conky_docker_status"
 )
 
 android=(
