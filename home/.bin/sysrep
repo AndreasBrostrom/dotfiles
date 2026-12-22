@@ -7,6 +7,7 @@
 _verbose="false"
 _interval="0.5"
 _top=5
+_topset="false"
 _color="auto"
 _sections=()
 _patterns=()
@@ -30,7 +31,8 @@ function showHelp() {
     echo "  --process, -p PATTERN          Only show processes matching PATTERN (regex, name or"
     echo "                                 command line, case ignored); repeatable. Exits 1 when"
     echo "                                 a pattern matches nothing. Add sections to show them too"
-    echo "  --top, -n N                    Processes/rows in the verbose lists (default $_top)"
+    echo "  --top, -n N                    Max processes/rows in the lists (default $_top; -p shows"
+    echo "                                 10, or all with -V)"
     echo "  --interval, -i SEC             Sample time for rates and usage (default $_interval)"
     echo "  --no-color                     Plain output (also NO_COLOR or when piped)"
     echo "  -h, --help                     Show this help message"
@@ -59,6 +61,7 @@ while [[ $# -gt 0 ]]; do
         --top|-n)
             [[ ! "$2" =~ ^[0-9]+$ ]] && echo "$(basename "$0"): $1 needs a number" >&2 && exit 2
             _top="$2"
+            _topset="true"
             shift
             ;;
         --interval|-i)
@@ -708,14 +711,20 @@ function showProcs() {
             continue
         fi
         rows=$count
-        if ! isVerbose && (( rows > 10 )); then rows=10; fi
+        # --top wins; otherwise 10, or everything with -V
+        if [[ $_topset == "true" ]]; then
+            (( rows > _top )) && rows=$_top
+        elif ! isVerbose && (( rows > 10 )); then
+            rows=10
+        fi
         awk -F'\t' -v lab="$(label PROC)" -v pat="$pat" -v n="$count" -v D="$D" -v N="$N" -v B="$B" "$_awklib"'
             { c += $3; m += $4; r += $5; g += $6; v += $7; t += $8; s += $9 }
             END { printf "%s %s%s%s  %s%d process%s%s  cpu %.1f%%  mem %.1f%%  rss %s", lab, B, pat, N, D, n, n == 1 ? "" : "es", N, c, m, human(r)
                   if (v > 0 || g > 0) printf "  gpu %.1f%%  vram %s", g, human(v)
                   printf "  threads %d  tcp %d\n", t, s }' "$_tmp/match"
         head -n "$rows" "$_tmp/match" | printProcs pid user cpu mem rss gpu vram thr tcp cmd
-        (( rows < count )) && printf '%s%s+ %d more, -V shows all%s\n' "$_ind" "$D" $(( count - rows )) "$N"
+        (( rows < count )) && printf '%s%s+ %d more, %s%s\n' "$_ind" "$D" $(( count - rows )) \
+            "$( [[ $_topset == "true" ]] && echo '--top raises the limit' || echo '-V shows all')" "$N"
     done
 }
 
