@@ -1,6 +1,6 @@
 #!/bin/bash
 # sysrep: one-shot system report for the terminal, local or over ssh (ssh host sysrep).
-# CPU, memory, GPU, network and connections like the conky widgets, sampled once and exit.
+# CPU, memory, disks, GPU, network and connections like the conky widgets, sampled once and exit.
 # Readings come from /proc and /sys (amdgpu straight from sysfs, NVIDIA via nvidia-smi);
 # ss, ip and lspci are used when they are there.
 
@@ -21,12 +21,13 @@ function showHelp() {
     echo "Sections:"
     echo "  cpu                            Usage, load and temperature"
     echo "  mem, memory, ram               Memory and swap"
+    echo "  disk, disks                    Space on mounted local disks (no snaps or network mounts)"
     echo "  gpu                            GPU load, VRAM and temperature (amdgpu, nvidia)"
-    echo "  net, network                   Traffic on the default interface"
+    echo "  net, network                   Traffic on the wired and wifi interfaces"
     echo "  conn, conns, connections       TCP/UDP socket counts"
     echo ""
     echo "Options:"
-    echo "  --verbose, -V                  Breakdown per section: cores, top processes, GPU clocks,"
+    echo "  --verbose, -V                  Breakdown per section: cores, top processes, disk I/O, GPU clocks,"
     echo "                                 interfaces, listening ports, busiest connections"
     echo "  --process, -p PATTERN          Only show processes matching PATTERN (regex, name or"
     echo "                                 command line, case ignored); repeatable. Exits 1 when"
@@ -78,6 +79,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         cpu)                            _sections+=("cpu") ;;
         mem|memory|ram)                 _sections+=("mem") ;;
+        disk|disks)                     _sections+=("disk") ;;
         gpu)                            _sections+=("gpu") ;;
         net|network)                    _sections+=("net") ;;
         conn|conns|connections)         _sections+=("conn") ;;
@@ -92,7 +94,7 @@ done
 
 # Nothing asked for: every section, unless only processes were asked for
 if [[ ${#_sections[@]} -eq 0 && ${#_patterns[@]} -eq 0 ]]; then
-    _sections=(cpu mem gpu net conn)
+    _sections=(cpu mem disk gpu net conn)
 fi
 function want() { [[ " ${_sections[*]} " == *" $1 "* ]]; }
 function isVerbose() { [[ $_verbose == "true" ]]; }
@@ -144,7 +146,17 @@ function rd() {
 }
 # Section label: 6 wide, bold cyan
 function label() { printf '%s%-6s%s' "$B$C" "$1" "$N"; }
-_ind="      "
+_ind="       "
+# Shared columns of the CPU, MEM, DISK and GPU rows, no newline; the details follow after it.
+# meter LABEL PERCENT USED TOTAL NAME [USED_COLOR] [NAME_COLOR] [NAME_WIDTH]
+_wname=5    # name column, widened to the mountpoints further down
+function meter() {
+    local pad=$(( ${8:-$_wname} - ${#5} ))
+    (( pad < 0 )) && pad=0
+    # Padded by hand: printf counts bytes, not characters
+    printf '%s %s %s%5s%%%s  %s%7s%s / %7s  %s%s%s%s  ' "$(label "$1")" "$(bar "${2%.*}")" "$(lvl "${2%.*}")" \
+        "$2" "$N" "$6" "$3" "$N" "$4" "$7" "$5" "$N" "$(rep ' ' "$pad")"
+}
 
 # Shared awk helpers: sizes the way conky prints them (820MiB, 4.44GiB, 11.2GiB)
 _awklib='
@@ -162,10 +174,11 @@ _tmp=$(mktemp -d "${TMPDIR:-/tmp}/sysrep.XXXXXX") || exit 1
 trap 'rm -rf "$_tmp"' EXIT
 
 # What has to be sampled twice
-_need_cpu="false" _need_pstat="false" _need_net="false" _need_gpuproc="false" _need_ss="false"
+_need_cpu="false" _need_pstat="false" _need_net="false" _need_gpuproc="false" _need_ss="false" _need_disk="false"
 want cpu && _need_cpu="true"
 want net && _need_net="true"
 isVerbose && want conn && _need_ss="true"
+isVerbose && want disk && _need_disk="true"
 isVerbose && want gpu && _need_gpuproc="true"
 if isVerbose && (want cpu || want mem); then _need_pstat="true"; fi
 if [[ ${#_patterns[@]} -gt 0 ]]; then _need_pstat="true"; _need_gpuproc="true"; fi
@@ -197,6 +210,7 @@ function snap() {
     rd /proc/uptime | cut -d' ' -f1 > "$_tmp/up$n"
     [[ $_need_cpu == "true" ]] && grep '^cpu' /proc/stat > "$_tmp/stat$n"
     [[ $_need_net == "true" ]] && tail -n +3 /proc/net/dev > "$_tmp/net$n"
+    [[ $_need_disk == "true" ]] && cat /proc/diskstats > "$_tmp/disk$n" 2>/dev/null
     [[ $_need_pstat == "true" ]] && cat /proc/[0-9]*/stat > "$_tmp/pstat$n" 2>/dev/null
     [[ $_need_gpuproc == "true" ]] && snapFdinfo "$_tmp/fd$n"
     [[ $_need_ss == "true" ]] && ss -tinpH state established > "$_tmp/ss$n" 2>/dev/null
@@ -429,10 +443,10 @@ function showCpu() {
     read -r l1 l5 l15 procs _ < /proc/loadavg
     temp=$(cpuTemp)
     lc=$(awk -v l="$l1" -v t="$_threads" 'BEGIN { r = l / t; print (r >= 1 ? 85 : (r >= 0.7 ? 60 : 0)) }')
-    printf '%s %s %s%5s%%%s  load %s%s %s %s%s %s/%s%s' "$(label CPU)" "$(bar "${pct%.*}")" \
-        "$(lvl "${pct%.*}")" "$pct" "$N" "$(lvl "$lc")" "$l1" "$l5" "$l15" "$N" "$D" "$_threads" "$N"
-    [[ -n "$temp" ]] && printf '  %s%s%s%s' "$(tempColor "$temp")" "$temp" "$_deg" "$N"
-    echo
+    # Load of the last minute against the number of threads
+    meter CPU "$pct" "$l1" "$_threads" load "$(lvl "$lc")" "$D"
+    [[ -n "$temp" ]] && printf '%s%s%s%s  ' "$(tempColor "$temp")" "$temp" "$_deg" "$N"
+    printf '%s5m%s %s  %s15m%s %s\n' "$D" "$N" "$l5" "$D" "$N" "$l15"
     isVerbose || return
 
     local model freq gov
@@ -468,8 +482,8 @@ function showMem() {
     }' /proc/meminfo > "$_tmp/mem"
     local pct used total sused stotal spct avail cached buffers shmem dirty
     read -r pct used total sused stotal spct avail cached buffers shmem dirty < "$_tmp/mem"
-    printf '%s %s %s%5s%%%s  %s / %s  %sswap%s %s%s%s / %s\n' "$(label MEM)" "$(bar "$pct")" "$(lvl "$pct")" \
-        "$pct" "$N" "$used" "$total" "$D" "$N" "$(lvl "$spct")" "$sused" "$N" "$stotal"
+    meter MEM "$pct" "$used" "$total" ram "" "$D"
+    printf '%sswap%s %s%s%s / %s\n' "$D" "$N" "$(lvl "$spct")" "$sused" "$N" "$stotal"
     isVerbose || return
 
     printf '%s%savailable%s %s  %scached%s %s  %sbuffers%s %s  %sshared%s %s  %sdirty%s %s\n' "$_ind" \
@@ -477,6 +491,69 @@ function showMem() {
     tail -n +2 /proc/swaps 2>/dev/null | awk -v ind="$_ind" -v D="$D" -v N="$N" "$_awklib"'
         { printf "%s%sswap%s %s %s(%s, prio %s)%s  %s / %s\n", ind, D, N, $1, D, $2, $5, N, human($4 * 1024), human($3 * 1024) }'
     procTable | sort -t$'\t' -k5,5nr | head -n "$_top" | printProcs pid user rss mem cpu cmd
+}
+
+# ---------------------------------------------------------------- disks
+# Mounted local filesystems, tab separated: mountpoint device type. Block devices and zfs, no loop
+# devices (snaps, images) or network block devices; / always counts unless it's on the network.
+# A device mounted more than once (bind mounts, btrfs subvolumes) is listed at its shortest path.
+function localMounts() {
+    awk -v OFS='\t' '
+        $3 ~ /^(nfs|cifs|smb|ceph|9p|fuse\.)/ || $3 == "squashfs" { next }
+        $2 != "/" && $3 != "zfs" && ($1 !~ /^\/dev\// || $1 ~ /^\/dev\/(loop|nbd|rbd|fuse)/) { next }
+        !($1 in mp) || length($2) <= length(mp[$1]) { mp[$1] = $2; type[$1] = $3 }
+        END { for (d in mp) print mp[d], d, type[d] }
+    ' /proc/self/mounts | LC_ALL=C sort
+}
+# Line the other rows up with the mountpoints, up to a point: one long path shouldn't stretch them all
+want disk && _wname=$(localMounts | awk -F'\t' '
+    { gsub(/\\0[0-7][0-7]/, " ", $1); if (length($1) > w) w = length($1) }
+    END { print (w < 5 ? 5 : (w > 16 ? 16 : w)) }')
+function showDisk() {
+    local mp dev type bs blocks free avail files ffree pct used total left lab="DISK" kn model io
+    local rows=() row wm=$_wname wd=0     # column widths: mountpoint and device
+    : > "$_tmp/diskv"
+    while IFS=$'\t' read -r mp dev type; do
+        printf -v mp '%b' "$mp"     # spaces are \040 in there
+        printf -v dev '%b' "$dev"
+        [[ -d "$mp" ]] || continue
+        read -r bs blocks free avail files ffree < <(stat -f -c '%S %b %f %a %c %d' -- "$mp" 2>/dev/null)
+        [[ "${blocks:-0}" -gt 0 ]] || continue
+        # Percentage like df: root's reserved blocks don't count as available
+        read -r pct used total left < <(awk -v s="$bs" -v b="$blocks" -v f="$free" -v a="$avail" "$_awklib"'
+            BEGIN { u = b - f; p = (u + a > 0) ? u * 100 / (u + a) : 0
+                printf "%d %s %s %s\n", (p > int(p)) ? int(p) + 1 : p, human(u * s), human(b * s), human(a * s) }')
+        rows+=("$pct"$'\t'"$used"$'\t'"$total"$'\t'"$mp"$'\t'"${dev#/dev/}"$'\t'"$type")
+        row=${dev#/dev/}
+        (( ${#mp} > wm )) && wm=${#mp}
+        (( ${#row} > wd )) && wd=${#row}
+        isVerbose || continue
+        kn=$(readlink -f -- "$dev"); kn=${kn##*/}     # /dev/mapper/x -> dm-0
+        # The model belongs to the whole disk, one level above a partition
+        model=$(rd "/sys/class/block/$kn/device/model")
+        [[ -z "$model" ]] && model=$(rd "/sys/class/block/$kn/../device/model")
+        io=$(awk -v el="$_elapsed" -v d="$kn" "$_awklib"'
+            $3 != d { next }
+            FILENAME == ARGV[1] { r = $6; w = $10; next }
+            { printf "%s/s\t%s/s", human(($6 - r) * 512 / el), human(($10 - w) * 512 / el) }' "$_tmp/disk0" "$_tmp/disk1" 2>/dev/null)
+        [[ -z "$io" ]] && io=$'-\t-'
+        if [[ "${files:-0}" -gt 0 ]]; then files="$(( (files - ffree) * 100 / files ))%"; else files="-"; fi
+        printf '%s\t%s\t%s\t%s\t%s\n' "$mp" "$left" "$files" "$io" "${model:--}" >> "$_tmp/diskv"
+    done < <(localMounts)
+    if [[ ${#rows[@]} -eq 0 ]]; then
+        printf '%s %sno local disks mounted%s\n' "$(label DISK)" "$D" "$N"
+        return
+    fi
+    for row in "${rows[@]}"; do
+        IFS=$'\t' read -r pct used total mp dev type <<< "$row"
+        meter "$lab" "$pct" "$used" "$total" "$mp" "" "" "$wm"
+        printf '%s%s%s  %s%s\n' "$D" "$dev" "$(rep ' ' $((wd - ${#dev})))" "$type" "$N"
+        lab=""
+    done
+    isVerbose || return
+    awk -F'\t' -v ind="$_ind" -v w="$wm" -v D="$D" -v N="$N" '
+        BEGIN { printf "%s%s%-" w "s  %7s  %6s  %9s  %9s  %s%s\n", ind, D, "MOUNT", "FREE", "INODES", "READ/s", "WRITE/s", "MODEL", N }
+        { printf "%s%-" w "s  %7s  %6s  %9s  %9s  %s\n", ind, $1, $2, $3, $4, $5, $6 }' "$_tmp/diskv"
 }
 
 # ---------------------------------------------------------------- gpu
@@ -502,11 +579,10 @@ function showGpu() {
         temp=""
         [[ -n "$h" && -r "$h/temp1_input" ]] && temp=$(( $(rd "$h/temp1_input") / 1000 ))
         name=$(gpuName "${_gpu_pci[i]}")
-        printf '%s %s %s%5s%%%s  vram %s%s%s / %s' "$(label "$lab")" "$(bar "${busy%.*}")" "$(lvl "${busy%.*}")" \
-            "$busy" "$N" "$(lvl "$vp")" "$(awk "$_awklib"'BEGIN { print human('"${vu:-0}"') }')" "$N" \
-            "$(awk "$_awklib"'BEGIN { print human('"${vt:-0}"') }')"
-        [[ -n "$temp" ]] && printf '  %s%s%s%s' "$(tempColor "$temp")" "$temp" "$_deg" "$N"
-        [[ -n "$name" ]] && printf '  %s%s%s' "$D" "$name" "$N"
+        meter "$lab" "$busy" "$(awk "$_awklib"'BEGIN { print human('"${vu:-0}"') }')" \
+            "$(awk "$_awklib"'BEGIN { print human('"${vt:-0}"') }')" vram "$(lvl "$vp")" "$D"
+        [[ -n "$temp" ]] && printf '%s%s%s%s  ' "$(tempColor "$temp")" "$temp" "$_deg" "$N"
+        [[ -n "$name" ]] && printf '%s%s%s' "$D" "$name" "$N"
         echo
         isVerbose || continue
         showAmdDetails "$dev" "$h"
@@ -559,9 +635,9 @@ function showNvidia() {
         idx=${idx// /} util=${util// /} temp=${temp// /}
         lab="GPU"; (( ${#_gpu_dev[@]} > 0 )) || [[ $idx != 0 ]] && lab="NV$idx"
         local vp=0; [[ ${mt// /} -gt 0 ]] && vp=$(( ${mu// /} * 100 / ${mt// /} ))
-        printf '%s %s %s%5s%%%s  vram %s%sMiB%s / %sMiB  %s%s%s%s  %s%s%s\n' "$(label "$lab")" "$(bar "$util")" \
-            "$(lvl "$util")" "$util.0" "$N" "$(lvl "$vp")" "${mu// /}" "$N" "${mt// /}" "$(tempColor "$temp")" "$temp" "$_deg" "$N" \
-            "$D" "${name# }" "$N"
+        meter "$lab" "$util.0" "$(awk "$_awklib"'BEGIN { print human('"${mu// /}"' * 1048576) }')" \
+            "$(awk "$_awklib"'BEGIN { print human('"${mt// /}"' * 1048576) }')" vram "$(lvl "$vp")" "$D"
+        printf '%s%s%s%s  %s%s%s\n' "$(tempColor "$temp")" "$temp" "$_deg" "$N" "$D" "${name# }" "$N"
         isVerbose || continue
         printf '%s%score%s %s MHz  %smemory%s %s MHz  %spower%s %s /%s W  %sfan%s %s%%\n' "$_ind" "$D" "$N" "${sclk# }" \
             "$D" "$N" "${mclk# }" "$D" "$N" "${pw# }" "$pcap" "$D" "$N" "${fan# }"
@@ -586,19 +662,38 @@ function netRates() {
 }
 function showNet() {
     netRates > "$_tmp/rates"
-    local dev addr
+    local dev addr name kind lab="NET" row rows=() wn=0 wa=0
     dev=$(defaultIface)
     # No default route: the busiest interface
     [[ -z "$dev" ]] && dev=$(awk '$1 != "lo" { print $4 + $5, $1 }' "$_tmp/rates" | sort -nr | awk 'NR == 1 { print $2 }')
-    addr=$(ifaceAddr "$dev")
-    [[ -z "$addr" ]] && addr=$(ifaceAddr "$dev" inet6)
-    awk -v dev="$dev" -v addr="$addr" -v lab="$(label NET)" -v dn="$_down" -v up="$_up" -v D="$D" -v N="$N" -v G="$G" -v Y="$Y" "$_awklib"'
-        $1 == dev { printf "%s %s %s%s%s  %s %9s/s%s  %s %9s/s%s  %stotal %s / %s%s\n", lab, dev, D, addr, N,
-            G dn, human($2), N, Y up, human($3), N, D, human($4), human($5), N }' "$_tmp/rates"
+    # The default interface first, then every other wired or wifi card that is up and has an address
+    while read -r name; do
+        addr=$(ifaceAddr "$name")
+        [[ -z "$addr" ]] && addr=$(ifaceAddr "$name" inet6)
+        if [[ $name != "$dev" ]]; then
+            [[ -e "/sys/class/net/$name/device" && -n "$addr" ]] || continue
+            [[ $(rd "/sys/class/net/$name/operstate") == down ]] && continue
+        fi
+        if [[ -e "/sys/class/net/$name/wireless" || -e "/sys/class/net/$name/phy80211" ]]; then kind="wifi"
+        elif [[ -e "/sys/class/net/$name/device" ]]; then kind="wired"
+        else kind="virtual"; fi     # bridge, vpn, container
+        [[ -z "$addr" ]] && addr="-"
+        rows+=("$name $kind $addr")
+        (( ${#name} > wn )) && wn=${#name}
+        (( ${#addr} > wa )) && wa=${#addr}
+    done < <(echo "$dev"; awk -v d="$dev" '$1 != d && $1 != "lo" { print $1 }' "$_tmp/rates")
+    for row in "${rows[@]}"; do
+        read -r name kind addr <<< "$row"
+        awk -v dev="$name" -v kind="$kind" -v addr="$addr" -v wn="$wn" -v wa="$wa" -v lab="$(label "$lab")" \
+            -v dn="$_down" -v up="$_up" -v D="$D" -v N="$N" -v G="$G" -v Y="$Y" "$_awklib"'
+            $1 == dev { printf "%s %-" wn "s  %s%-7s  %-" wa "s%s  %s %9s/s%s  %s %9s/s%s  %stotal %7s / %7s%s\n", lab, dev, D, kind, addr, N,
+                G dn, human($2), N, Y up, human($3), N, D, human($4), human($5), N }' "$_tmp/rates"
+        lab=""
+    done
     isVerbose || return
 
     printf '%s%s%-14s %-5s %10s %12s %12s %10s %10s  %s%s\n' "$_ind" "$D" "IFACE" "STATE" "SPEED" "RX/s" "TX/s" "RX" "TX" "ADDRESS" "$N"
-    local name rx tx rxt txt state speed veth=0 a
+    local rx tx rxt txt state speed veth=0 a
     while read -r name rx tx rxt txt; do
         [[ $name == lo ]] && continue
         [[ $name == veth* ]] && { veth=$(( veth + 1 )); continue; }
@@ -731,6 +826,7 @@ function showProcs() {
 header
 want cpu && showCpu
 want mem && showMem
+want disk && showDisk
 want gpu && showGpu
 want net && showNet
 want conn && showConn
