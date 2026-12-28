@@ -10,6 +10,8 @@ _repos=(
     "dotfiles_private"
     "Tools"
     "wdotfiles"
+    "secure"
+    "vault"
 )
 
 # Grimdark palette (see style.css)
